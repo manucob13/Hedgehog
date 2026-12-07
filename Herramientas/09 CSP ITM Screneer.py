@@ -1039,6 +1039,7 @@ def _itm_rows(cands, mode="call"):
     for c in cands:
         pct = c.get("otm_pct") if is_put else c.get("itm_pct")
         row = {
+            "Opción": "PUT" if is_put else "CALL",
             "Vencimiento": c["expiration"].strftime("%d %b %Y"),
             "DTE": c["dte"],
             "Strike OTM" if is_put else "Strike ITM": f"${c['strike']:.2f}",
@@ -1070,6 +1071,7 @@ def _recovery_rows(rr):
         delta = c.get("delta")
         row = {
             "Selección": label,
+            "Opción": "PUT" if is_put else "CALL",
             "Tipo": tipo,
             "Vencimiento": c["expiration"].strftime("%d %b %Y"),
             "DTE": c["dte"],
@@ -1175,6 +1177,7 @@ def render_recovery_options(rr):
 
     with st.expander("📋 Ver todos los vencimientos analizados (ATM)"):
         atm_rows = [{
+            "Opción": "PUT" if is_put else "CALL",
             "Vencimiento": c["expiration"].strftime("%d %b %Y"),
             "DTE": c["dte"],
             "Strike ATM": f"${c['strike']:.2f}",
