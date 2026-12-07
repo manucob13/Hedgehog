@@ -33,11 +33,16 @@ tickers del X% de skew más alto del escaneo.
 CALCULADORAS DE RECOVERY (covered calls ATM / ITM):
 - Recovery Asignación: tras una asignación de CSP (precio de asignación,
   prima cobrada y comisión).
-- Recovery Posición: para acciones que ya tienes y tienen una pérdida
-  latente TOTAL en $ (sin comisión). Coste base efectivo = precio en vivo
-  + pérdida/100.
-Ambas comparten el mismo núcleo de búsqueda (_recovery_search) y el mismo
-bloque de resultados (render_recovery_options).
+- Recovery Posición: pérdida latente TOTAL en $ (sin comisión). Checkbox
+  "Shares":
+    · Marcado (tienes las acciones): covered calls ATM/ITM. Coste base
+      efectivo = precio en vivo + pérdida/100.
+    · Desmarcado (sin acciones): cash secured puts ATM/OTM cuya PRIMA
+      recupera la pérdida (neto = prima x 100 - pérdida), núcleo
+      _recovery_search_put. En la tabla "ITM" pasa a "OTM" y se añade la
+      columna Capital requerido (strike x 100).
+Ambas comparten el bloque de resultados (render_recovery_options); las
+calls usan _recovery_search y los puts _recovery_search_put.
 
 RESULTADOS DE RECOVERY — TABLA UNIFICADA:
 Los resultados se muestran en UNA sola tabla comparativa (mismas columnas
@@ -892,17 +897,115 @@ def build_recovery_calculator(ticker, assignment_price, premium_received=0.0,
     return _recovery_search(out, ticker, current_price, effective_cost_basis,
                             commission_total, max_dte)
 
-def build_recovery_position_calculator(ticker, loss_total_dollar, max_dte=RECOVERY_MAX_DTE):
-    """RECOVERY POSICIÓN. Para acciones que YA tienes (100 acciones, 1
-    contrato) con una pérdida latente TOTAL en $ (en positivo, p. ej. 38).
-    Sin comisión.
+def _recovery_search_put(out, ticker, current_price, loss_total_dollar, max_dte):
+    """RECOVERY POSICIÓN SIN ACCIONES: busca cash secured puts OTM/ATM cuya
+    PRIMA recupera la pérdida. Resultado neto por contrato:
+        prima*100 - pérdida_total
+    Usa las mismas claves de salida que _recovery_search (para reutilizar
+    render_recovery_options) y marca out["mode"] = "put".
+      - ATM = el strike MÁS CERCANO por debajo (o igual) al precio
+        (intrínseco 0, toda la prima es extrínseco).
+      - Las claves 'itm_*' guardan aquí los OTM con resultado neto >=
+        RECOVERY_MIN_MARGIN.
+      - Más profundo = strike más bajo (mayor % OTM)."""
+    out["mode"] = "put"
+    expirations = get_option_expirations(ticker)
+    if not expirations:
+        out["error"] = "Este ticker no tiene vencimientos de opciones listados en Alpaca."
+        return out
 
-    COSTE BASE EFECTIVO:
-        coste_base_efectivo = precio_en_vivo + pérdida_total / 100
+    today = date.today()
+    valid_exps = sorted([e for e in expirations if today < e <= today + timedelta(days=max_dte)])
+    if not valid_exps:
+        out["error"] = f"No hay vencimientos dentro de los próximos {max_dte} días para este ticker."
+        return out
 
-    Después busca covered calls ATM / ITM que recuperen esa pérdida con el
-    mismo núcleo que la calculadora de asignación."""
+    candidates, otm_all = [], []
+    for exp in valid_exps:
+        _, puts = get_option_chain(ticker, exp)
+        if puts is None or puts.empty:
+            continue
+        dte = (exp - today).days
+
+        p = puts.copy()
+        p["bid"] = pd.to_numeric(p["bid"], errors="coerce").fillna(0)
+        p["ask"] = pd.to_numeric(p["ask"], errors="coerce").fillna(0)
+        p["mid"] = (p["bid"] + p["ask"]) / 2
+        p = p[(p["bid"] > 0) & (p["ask"] > 0) & (p["mid"] > 0) & (p["strike"] <= current_price)]
+        if p.empty:
+            continue
+
+        rows = []
+        for _, r in p.iterrows():
+            iv = pd.to_numeric(r.get("impliedVolatility"), errors="coerce")
+            iv = 0.0 if pd.isna(iv) else float(iv)
+            strike = float(r["strike"])
+            net = round(float(r["mid"]) * 100 - loss_total_dollar, 2)
+            rows.append({
+                "expiration": exp, "dte": dte, "strike": strike,
+                "mid": round(float(r["mid"]), 2),
+                "bid": round(float(r["bid"]), 2),
+                "ask": round(float(r["ask"]), 2),
+                "oi": _safe_int(r.get("openInterest", 0)),
+                "volume": _safe_int(r.get("volume", 0)),
+                "iv_pct": round(iv * 100, 2) if iv > 0 else None,
+                "delta": bs_put_delta(current_price, strike, dte / 365.0, iv) if iv > 0 else None,
+                "otm_pct": round((current_price - strike) / current_price * 100, 2),
+                "capital": round(strike * 100, 2),
+                "recovery_dollar": net,
+                "covers_loss": net >= 0,
+            })
+
+        candidates.append(max(rows, key=lambda c: c["strike"]))      # ATM (el más cercano)
+        otm_all.extend(c for c in rows if c["covers_loss"])
+
+    if not candidates:
+        out["error"] = "No se encontraron cadenas de puts válidas en ningún vencimiento disponible."
+        return out
+
+    out["all_candidates"] = candidates
+    covering = [c for c in candidates if c["covers_loss"]]
+    if covering:
+        first = covering[0]
+        idx = candidates.index(first)
+        out["first_covering"] = first
+        out["next_after_first"] = candidates[idx + 1] if idx + 1 < len(candidates) else None
+        out["meets_target"] = True
+    else:
+        out["best_effort"] = max(candidates, key=lambda c: c["recovery_dollar"])
+        out["meets_target"] = False
+
+    out["itm_all_candidates"] = otm_all
+    margin_list = [c for c in otm_all if c["recovery_dollar"] >= RECOVERY_MIN_MARGIN]
+    out["itm_margin_candidates"] = margin_list
+
+    if margin_list:
+        out["itm_deepest"] = sorted(margin_list, key=lambda c: (c["strike"], c["dte"]))[0]
+        nearest_dte = min(c["dte"] for c in margin_list)
+        in_nearest = [c for c in margin_list if c["dte"] == nearest_dte]
+        out["itm_nearest_deep"] = sorted(in_nearest, key=lambda c: (c["strike"], -c["recovery_dollar"]))[0]
+        per_exp = {}
+        for c in margin_list:
+            cur = per_exp.get(c["expiration"])
+            if cur is None or c["strike"] < cur["strike"]:
+                per_exp[c["expiration"]] = c
+        out["itm_deepest_per_exp"] = [per_exp[k] for k in sorted(per_exp)]
+    else:
+        out["itm_deepest"] = None
+        out["itm_nearest_deep"] = None
+        out["itm_deepest_per_exp"] = []
+    return out
+
+def build_recovery_position_calculator(ticker, loss_total_dollar, has_shares=True,
+                                       max_dte=RECOVERY_MAX_DTE):
+    """RECOVERY POSICIÓN. Pérdida latente TOTAL en $ (positivo, p. ej. 38),
+    1 contrato = 100 acciones. Sin comisión.
+    - has_shares=True: tienes las acciones → covered calls ATM/ITM.
+      Coste base efectivo = precio_en_vivo + pérdida_total / 100.
+    - has_shares=False: no tienes acciones → cash secured puts ATM/OTM cuya
+      prima recupera la pérdida (neto = prima*100 - pérdida)."""
     out = {"ticker": ticker, "error": None, "current_price": None,
+           "mode": "call" if has_shares else "put",
            "loss_dollar": round(float(loss_total_dollar), 2),
            "loss_per_share": round(float(loss_total_dollar) / 100, 4),
            "commission_total": 0.0}
@@ -919,6 +1022,9 @@ def build_recovery_position_calculator(ticker, loss_total_dollar, max_dte=RECOVE
     current_price = get_live_price(ticker, fallback_price)
     out["current_price"] = current_price
 
+    if not has_shares:
+        return _recovery_search_put(out, ticker, current_price, float(loss_total_dollar), max_dte)
+
     loss_per_share = float(loss_total_dollar) / 100
     effective_cost_basis = current_price + loss_per_share
     out["effective_cost_basis"] = round(effective_cost_basis, 2)
@@ -926,45 +1032,62 @@ def build_recovery_position_calculator(ticker, loss_total_dollar, max_dte=RECOVE
     return _recovery_search(out, ticker, current_price, effective_cost_basis,
                             0.0, max_dte)
 
-def _itm_rows(cands):
-    """Filas para los desplegables de detalle ITM."""
-    return [{
-        "Vencimiento": c["expiration"].strftime("%d %b %Y"),
-        "DTE": c["dte"],
-        "Strike ITM": f"${c['strike']:.2f}",
-        "% ITM": f"{c['itm_pct']:.2f}%" if c.get("itm_pct") is not None else "—",
-        "Mid": f"${c['mid']:.2f}",
-        "Delta": f"{c['delta']:.3f}" if c.get("delta") is not None else "—",
-        "IV %": f"{c['iv_pct']:.2f}%" if c.get("iv_pct") else "—",
-        "OI": c["oi"],
-        "Volumen": c["volume"],
-        "Resultado neto": f"${c['recovery_dollar']:.2f}",
-    } for c in cands]
+def _itm_rows(cands, mode="call"):
+    """Filas para los desplegables de detalle (ITM en calls, OTM en puts)."""
+    is_put = mode == "put"
+    rows = []
+    for c in cands:
+        pct = c.get("otm_pct") if is_put else c.get("itm_pct")
+        row = {
+            "Vencimiento": c["expiration"].strftime("%d %b %Y"),
+            "DTE": c["dte"],
+            "Strike OTM" if is_put else "Strike ITM": f"${c['strike']:.2f}",
+            "% OTM" if is_put else "% ITM": f"{pct:.2f}%" if pct is not None else "—",
+            "Mid": f"${c['mid']:.2f}",
+            "Delta": f"{c['delta']:.3f}" if c.get("delta") is not None else "—",
+            "IV %": f"{c['iv_pct']:.2f}%" if c.get("iv_pct") else "—",
+            "OI": c["oi"],
+            "Volumen": c["volume"],
+        }
+        if is_put:
+            row["Capital requerido"] = f"${c['capital']:,.0f}"
+        row["Resultado neto"] = f"${c['recovery_dollar']:.2f}"
+        rows.append(row)
+    return rows
 
 def _recovery_rows(rr):
     """Filas de la TABLA UNIFICADA de recovery (mismas columnas para ATM e
-    ITM). Orden: ATM más cercano que cubre, ATM siguiente, ITM más cercano
-    e ITM más profundo (si ambos coinciden, una sola fila combinada)."""
+    ITM/OTM). Orden: ATM más cercano que cubre, ATM siguiente, ITM/OTM más
+    cercano y ITM/OTM más profundo (si coinciden, una sola fila combinada).
+    En modo put se añade 'Capital requerido' y el % es OTM."""
     rows = []
+    is_put = rr.get("mode") == "put"
+    side = "OTM" if is_put else "ITM"
+    pct_key = "otm_pct" if is_put else "itm_pct"
 
     def add(label, tipo, c):
-        itm_pct = c.get("itm_pct")
+        pct = c.get(pct_key)
         delta = c.get("delta")
-        rows.append({
+        row = {
             "Selección": label,
             "Tipo": tipo,
             "Vencimiento": c["expiration"].strftime("%d %b %Y"),
             "DTE": c["dte"],
             "Strike": f"${c['strike']:.2f}",
-            "% ITM": f"{itm_pct:.2f}%" if itm_pct is not None else "—",
+            f"% {side}": f"{pct:.2f}%" if pct is not None else "—",
             "Delta": f"{delta:.3f}" if delta is not None else "—",
             "Prima Mid": f"${c['mid']:.2f}",
+        }
+        if is_put:
+            row["Capital requerido"] = f"${c['capital']:,.0f}"
+        row.update({
             "Resultado neto": f"${c['recovery_dollar']:.2f}",
             "¿Cubre?": "✅" if c["recovery_dollar"] >= 0 else "❌",
             "IV %": f"{c['iv_pct']:.2f}%" if c.get("iv_pct") else "—",
             "OI": c["oi"],
             "Volumen": c["volume"],
         })
+        rows.append(row)
 
     # ── ATM ───────────────────────────────────────────────────────────
     if rr.get("meets_target"):
@@ -975,36 +1098,42 @@ def _recovery_rows(rr):
     elif rr.get("best_effort"):
         add("⚠️ Mejor ATM disponible (no cubre)", "ATM", rr["best_effort"])
 
-    # ── ITM con margen ────────────────────────────────────────────────
+    # ── ITM / OTM con margen ──────────────────────────────────────────
     near = rr.get("itm_nearest_deep")
     deep = rr.get("itm_deepest")
+    m = f"margen ≥ ${RECOVERY_MIN_MARGIN:.0f}"
     if near and deep and near["expiration"] == deep["expiration"] and near["strike"] == deep["strike"]:
-        add(f"📅🏆 ITM más cercano y más profundo (margen ≥ ${RECOVERY_MIN_MARGIN:.0f})", "ITM", deep)
+        add(f"📅🏆 {side} más cercano y más profundo ({m})", side, deep)
     else:
         if near:
-            add(f"📅 ITM más cercano (margen ≥ ${RECOVERY_MIN_MARGIN:.0f})", "ITM", near)
+            add(f"📅 {side} más cercano ({m})", side, near)
         if deep:
-            add(f"🏆 ITM más profundo (margen ≥ ${RECOVERY_MIN_MARGIN:.0f})", "ITM", deep)
+            add(f"🏆 {side} más profundo ({m})", side, deep)
 
     return rows
 
 def render_recovery_options(rr):
-    """Bloque de resultados COMÚN a ambas calculadoras de recovery: banner
-    de estado, TABLA UNIFICADA (ATM + ITM con margen) y tablas desplegables
-    de detalle. Se llama solo si rr no tiene error."""
+    """Bloque de resultados COMÚN a las calculadoras de recovery (calls y
+    puts): banner de estado, TABLA UNIFICADA (ATM + ITM/OTM con margen) y
+    tablas desplegables de detalle. Se llama solo si rr no tiene error."""
+    is_put = rr.get("mode") == "put"
+    mode = "put" if is_put else "call"
+    side = "OTM" if is_put else "ITM"
+    leg = "put ATM" if is_put else "ATM"
+
     if rr.get("meets_target"):
         first = rr["first_covering"]
         st.success(
             f"✅ Con vencimiento **{first['expiration'].strftime('%d %b %Y')}** "
-            f"(DTE={first['dte']}) ya recuperas la pérdida completa con el ATM."
+            f"(DTE={first['dte']}) ya recuperas la pérdida completa con el {leg}."
         )
     else:
         best = rr["best_effort"]
         st.error(
             f"🔴 Ningún vencimiento dentro de {RECOVERY_MAX_DTE} días cubre la "
-            f"pérdida completa con el ATM. El mejor disponible es "
+            f"pérdida completa con el {leg}. El mejor disponible es "
             f"**{best['expiration'].strftime('%d %b %Y')}** (DTE={best['dte']}), "
-            f"strike ATM ${best['strike']:.2f}, prima ${best['mid']:.2f} — "
+            f"strike {'put ' if is_put else 'ATM '}${best['strike']:.2f}, prima ${best['mid']:.2f} — "
             f"resultado neto **${best['recovery_dollar']:.2f}** "
             f"(sigues perdiendo ${-best['recovery_dollar']:.2f})."
         )
@@ -1013,20 +1142,34 @@ def render_recovery_options(rr):
     rows = _recovery_rows(rr)
     if rows:
         st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
-    st.caption(
-        f"ATM = strike más cercano al precio (máximo extrínseco). ITM = strikes por debajo "
-        f"del precio con resultado neto ≥ ${RECOVERY_MIN_MARGIN:.0f} (colchón para comisiones "
-        f"y slippage), buscando en todos los vencimientos hasta {RECOVERY_MAX_DTE} días. "
-        f"'ITM más cercano' = el más profundo del primer vencimiento válido; 'ITM más profundo' "
-        f"= el strike más bajo (mayor % ITM) de cualquier vencimiento: más protección a la baja, "
-        f"con menos extrínseco y más probabilidad de asignación. En un ATM, el % ITM puede ser "
-        f"ligeramente negativo si el strike queda por encima del precio."
-    )
+
+    if is_put:
+        st.caption(
+            f"Sin acciones: la pérdida se recupera SOLO con la prima del put "
+            f"(neto = prima×100 − pérdida). ATM = strike más cercano por debajo del "
+            f"precio (máxima prima). OTM = strikes por debajo del precio con resultado "
+            f"neto ≥ ${RECOVERY_MIN_MARGIN:.0f} (colchón para comisiones y slippage), "
+            f"en todos los vencimientos hasta {RECOVERY_MAX_DTE} días. 'OTM más cercano' = "
+            f"el más profundo del primer vencimiento válido; 'OTM más profundo' = el "
+            f"strike más bajo (mayor % OTM) de cualquier vencimiento: más colchón, menos "
+            f"prima. Si te asignan, compras 100 acciones al strike (capital = strike×100) "
+            f"y tu coste base sería strike − prima."
+        )
+    else:
+        st.caption(
+            f"ATM = strike más cercano al precio (máximo extrínseco). ITM = strikes por debajo "
+            f"del precio con resultado neto ≥ ${RECOVERY_MIN_MARGIN:.0f} (colchón para comisiones "
+            f"y slippage), buscando en todos los vencimientos hasta {RECOVERY_MAX_DTE} días. "
+            f"'ITM más cercano' = el más profundo del primer vencimiento válido; 'ITM más profundo' "
+            f"= el strike más bajo (mayor % ITM) de cualquier vencimiento: más protección a la baja, "
+            f"con menos extrínseco y más probabilidad de asignación. En un ATM, el % ITM puede ser "
+            f"ligeramente negativo si el strike queda por encima del precio."
+        )
     if rr.get("meets_target") and not rr.get("next_after_first"):
         st.caption("ℹ️ No hay otro vencimiento ATM disponible dentro del rango para comparar.")
     if not rr.get("itm_nearest_deep") and not rr.get("itm_deepest"):
         st.info(
-            f"Ningún strike ITM alcanza un resultado neto de ${RECOVERY_MIN_MARGIN:.0f} "
+            f"Ningún strike {side} alcanza un resultado neto de ${RECOVERY_MIN_MARGIN:.0f} "
             f"en ningún vencimiento dentro de {RECOVERY_MAX_DTE} días."
         )
 
@@ -1046,14 +1189,14 @@ def render_recovery_options(rr):
 
     per_exp = rr.get("itm_deepest_per_exp") or []
     if per_exp:
-        with st.expander(f"📋 ITM más profundo de cada vencimiento (margen ≥ ${RECOVERY_MIN_MARGIN:.0f})"):
-            st.dataframe(pd.DataFrame(_itm_rows(per_exp)), use_container_width=True, hide_index=True)
+        with st.expander(f"📋 {side} más profundo de cada vencimiento (margen ≥ ${RECOVERY_MIN_MARGIN:.0f})"):
+            st.dataframe(pd.DataFrame(_itm_rows(per_exp, mode)), use_container_width=True, hide_index=True)
 
     itm_all = rr.get("itm_all_candidates") or []
     if itm_all:
-        with st.expander("📋 Ver todos los candidatos ITM que cubren la pérdida (≥ $0)"):
+        with st.expander(f"📋 Ver todos los candidatos {side} que cubren la pérdida (≥ $0)"):
             sorted_all = sorted(itm_all, key=lambda x: (x["dte"], -x["strike"]))
-            st.dataframe(pd.DataFrame(_itm_rows(sorted_all)), use_container_width=True, hide_index=True)
+            st.dataframe(pd.DataFrame(_itm_rows(sorted_all, mode)), use_container_width=True, hide_index=True)
 
 # ======================================================================
 # 5a. FASE 1 — precio diario + SMA30/SMA200 (paralela)
@@ -1921,20 +2064,22 @@ def main():
 
     st.divider()
 
-    # ── Calculadora Recovery Posición (acciones ya en cartera con pérdida) ──
+    # ── Calculadora Recovery Posición (con acciones: covered call · sin acciones: CSP) ──
     st.markdown("### 🔄 Calculadora Recovery Posición")
     st.caption(
-        f"Para acciones que YA tienes (100 acciones, 1 contrato) con una pérdida "
-        f"latente total en dólares: introduce el ticker y la pérdida en positivo "
-        f"(por ejemplo, 38). Tu coste base efectivo se calcula como precio en vivo "
-        f"+ pérdida/100, y se buscan las covered calls ATM e ITM que recuperan esa "
-        f"pérdida (con el ITM exigiendo ${RECOVERY_MIN_MARGIN:.0f} de margen), con "
-        f"vencimiento a un máximo de {RECOVERY_MAX_DTE} días. Sin comisión. "
-        f"Los resultados se muestran en la misma tabla comparativa que la calculadora "
-        f"de asignación."
+        f"Para una posición con una pérdida latente total en dólares: introduce el "
+        f"ticker y la pérdida en positivo (por ejemplo, 38). "
+        f"**Con 'Shares' marcado** (tienes las 100 acciones): tu coste base efectivo "
+        f"es precio en vivo + pérdida/100, y se buscan las covered calls ATM e ITM que "
+        f"recuperan esa pérdida (el ITM exigiendo ${RECOVERY_MIN_MARGIN:.0f} de margen). "
+        f"**Sin 'Shares'** (no tienes acciones): se buscan cash secured puts ATM/OTM "
+        f"cuya prima recupere la pérdida (neto = prima×100 − pérdida, OTM con "
+        f"${RECOVERY_MIN_MARGIN:.0f} de margen). Vencimiento a un máximo de "
+        f"{RECOVERY_MAX_DTE} días. Sin comisión. Mismo formato de tabla comparativa "
+        f"que la calculadora de asignación."
     )
 
-    pc1, pc2, pc3 = st.columns([2, 1.5, 1])
+    pc1, pc2, pc3, pc4 = st.columns([2, 1.5, 0.8, 1])
     with pc1:
         position_ticker_raw = st.text_input("Ticker", value="", placeholder="AAPL", key="position_ticker_input")
     with pc2:
@@ -1946,6 +2091,14 @@ def main():
         )
     with pc3:
         st.markdown("&nbsp;")
+        position_has_shares = st.checkbox(
+            "Shares", value=True, key="position_has_shares",
+            help="Marcado: tengo las acciones → covered calls ATM/ITM. Desmarcado: "
+                 "no tengo acciones → cash secured puts ATM/OTM cuya prima recupere "
+                 "la pérdida.",
+        )
+    with pc4:
+        st.markdown("&nbsp;")
         position_btn = st.button("🔄 Buscar Recovery", use_container_width=True, key="position_btn")
 
     if position_btn:
@@ -1955,26 +2108,36 @@ def main():
         else:
             with st.spinner(f"Buscando recovery para {position_ticker}..."):
                 st.session_state["recovery_position_result"] = build_recovery_position_calculator(
-                    position_ticker, position_loss_total,
+                    position_ticker, position_loss_total, has_shares=position_has_shares,
                 )
 
     pr = st.session_state.get("recovery_position_result")
     if pr:
-        st.markdown(f"#### 📄 {pr['ticker']}")
+        pr_is_put = pr.get("mode") == "put"
+        st.markdown(
+            f"#### 📄 {pr['ticker']} · "
+            f"{'Cash Secured Put (sin acciones)' if pr_is_put else 'Covered Call (con acciones)'}"
+        )
         if pr.get("error"):
             st.warning(f"⚠️ {pr['error']}")
         elif pr.get("current_price") is not None:
-            p1, p2, p3 = st.columns(3)
-            p1.metric("💲 Precio en vivo", f"${pr['current_price']:.2f}")
-            p2.metric(
-                "📐 Coste base efectivo", f"${pr['effective_cost_basis']:.2f}",
-                help=(
-                    f"= Precio en vivo (${pr['current_price']:.2f}) + pérdida total "
-                    f"(${pr['loss_dollar']:.2f}) / 100."
-                ),
-            )
-            p3.metric("📉 Pérdida no realizada", f"${pr['loss_dollar']:.2f}",
-                       delta=f"-{pr['loss_per_share']:.2f}/acción", delta_color="inverse")
+            if pr_is_put:
+                p1, p2 = st.columns(2)
+                p1.metric("💲 Precio en vivo", f"${pr['current_price']:.2f}")
+                p2.metric("📉 Pérdida a recuperar", f"${pr['loss_dollar']:.2f}",
+                          help="Se recupera solo con la prima del put: neto = prima×100 − pérdida.")
+            else:
+                p1, p2, p3 = st.columns(3)
+                p1.metric("💲 Precio en vivo", f"${pr['current_price']:.2f}")
+                p2.metric(
+                    "📐 Coste base efectivo", f"${pr['effective_cost_basis']:.2f}",
+                    help=(
+                        f"= Precio en vivo (${pr['current_price']:.2f}) + pérdida total "
+                        f"(${pr['loss_dollar']:.2f}) / 100."
+                    ),
+                )
+                p3.metric("📉 Pérdida no realizada", f"${pr['loss_dollar']:.2f}",
+                          delta=f"-{pr['loss_per_share']:.2f}/acción", delta_color="inverse")
 
             render_recovery_options(pr)
 
